@@ -497,7 +497,47 @@ const toEmail=(u)=>u.trim().toLowerCase().replace(/[^a-z0-9._-]/g,'')+'@absidifi
    This prevents the race condition where a new device initialises state as [] from empty
    localStorage and immediately overwrites Firebase with empty data before the snapshot fires. ── */
 const _fbReady={};
-const _lastCloud={}; /* last raw value received from / written to the cloud per doc, to stop echo writes */
+const BK_KEYS=['ph_income','ph_exp','ph_accts','ph_cards','ph_clients','ph_subs','ph_settings','ph_tithe_log','ph_savings_log','ph_invest_log','ph_transfers','ph_loans','ph_debts','ph_payroll','ph_emps','ph_plans'];
+const _lastCloud={};
+const _rev={};      /* last cloud revision this device has seen, per doc */
+const _setters={};  /* state setters per doc, so a merge can refresh the screen */
+const _dirty=new Set(); /* docs whose cloud write is pending (offline / failed) */
+/* Merge two id-based lists: everything in either list survives, this device's copy wins for the same id */
+const _mergeById=(cloudRaw,localRaw)=>{
+  try{
+    const a=JSON.parse(cloudRaw),b=JSON.parse(localRaw);
+    if(Array.isArray(a)&&Array.isArray(b)&&a.every(x=>x&&x.id)&&b.every(x=>x&&x.id)){
+      const ids=new Set(b.map(x=>x.id));
+      return JSON.stringify([...b,...a.filter(x=>!ids.has(x.id))]);
+    }
+  }catch(e){}
+  return null;
+};
+/* Safe cloud write: never blindly replaces a newer cloud copy. If the cloud changed since this device last
+   saw it (another device wrote in between), the two lists are merged instead of overwritten. */
+const cloudWrite=(k,raw)=>{
+  if(!db)return;
+  if(!navigator.onLine){_dirty.add(k);return;}
+  const ref=db.collection('absidifinance').doc(k);
+  db.runTransaction(async tx=>{
+    const snap=await tx.get(ref);
+    const cur=snap.exists?snap.data():null;
+    const curRev=(cur&&cur.rev)||0;
+    let out=raw;
+    if(cur&&cur.v!==undefined&&cur.v!==raw&&curRev!==(_rev[k]||0)){
+      const m=_mergeById(cur.v,raw);
+      if(m)out=m;
+    }
+    tx.set(ref,{v:out,rev:curRev+1});
+    return{out,rev:curRev+1};
+  }).then(r=>{
+    _dirty.delete(k);_rev[k]=r.rev;_lastCloud[k]=r.out;
+    if(r.out!==raw){
+      try{localStorage.setItem(k,r.out);if(_setters[k])_setters[k](JSON.parse(r.out));}catch(e){}
+    }
+  }).catch(()=>{_dirty.add(k);});
+};
+window.addEventListener('online',()=>{[..._dirty].forEach(k=>{const raw=localStorage.getItem(k);if(raw!==null)cloudWrite(k,raw);});}); /* last raw value received from / written to the cloud per doc, to stop echo writes */
 const _GUARDED_KEYS=['ph_income','ph_exp','ph_subs','ph_payroll','ph_clients','ph_accts','ph_cards'];
 /* ph_emps intentionally excluded: deleting the last employee must write [] to Firestore,
    otherwise the onSnapshot listener restores the deleted employee (ghost payroll bug) */
@@ -518,7 +558,7 @@ const ls={
         }
       }
       localStorage.setItem(k,JSON.stringify(v));
-      if(db&&_fbReady[k]){const raw=JSON.stringify(v);if(_lastCloud[k]!==raw){_lastCloud[k]=raw;db.collection('absidifinance').doc(k).set({v:raw}).catch(()=>{});}}
+      if(db&&_fbReady[k]){const raw=JSON.stringify(v);if(_lastCloud[k]!==raw){cloudWrite(k,raw);}}
     }catch{}
   },
   del:(k)=>{try{localStorage.removeItem(k);}catch{}},
@@ -1439,6 +1479,7 @@ function MainApp({onLogout}){
     ];
     const unsubs=watches.map(({k,set})=>{
       const docKey=k+'_'+userId;
+      _setters[docKey]=set;
       return db.collection('absidifinance').doc(docKey).onSnapshot(doc=>{
         /* mark this key as Firebase-ready on first snapshot — must happen BEFORE the
            hasPendingWrites early-return so writes from here on are always allowed */
@@ -1447,7 +1488,16 @@ function MainApp({onLogout}){
         if(!doc.metadata.fromCache)_fbReady[docKey]=true;
         /* skip writes that originated from THIS device to avoid loops */
         if(doc.metadata.hasPendingWrites)return;
-        if(doc.exists){const d=doc.data();if(d&&d.v!==undefined){try{const v=JSON.parse(d.v);_lastCloud[docKey]=d.v;localStorage.setItem(docKey,d.v);set(v);}catch(e){}}}
+        if(doc.exists){const d=doc.data();if(d&&d.v!==undefined){try{
+          const inRev=d.rev||0;
+          /* An old copy of the app (no revision numbers) just overwrote the cloud: keep anything this device has that the cloud list lost */
+          if(!doc.metadata.fromCache&&(_rev[docKey]||0)>0&&inRev===0){
+            const localRaw=localStorage.getItem(docKey);
+            const m=localRaw?_mergeById(d.v,localRaw):null;
+            if(m&&m!==d.v){_rev[docKey]=0;_lastCloud[docKey]=null;localStorage.setItem(docKey,m);set(JSON.parse(m));cloudWrite(docKey,m);return;}
+          }
+          _rev[docKey]=inRev;
+          const v=JSON.parse(d.v);_lastCloud[docKey]=d.v;localStorage.setItem(docKey,d.v);set(v);}catch(e){}}}
         else if(!doc.metadata.fromCache){
           /* Firebase doc doesn't exist.
              If this device's localStorage still has data, push it back up to Firebase
@@ -1460,7 +1510,7 @@ function MainApp({onLogout}){
               const _hasData=Array.isArray(_lsVal)?_lsVal.length>0:(_lsVal!=null);
               if(_hasData){
                 /* Restore this device's localStorage data back to Firebase */
-                db.collection('absidifinance').doc(docKey).set({v:_lsRaw}).catch(()=>{});
+                cloudWrite(docKey,_lsRaw);
                 console.info('AbsidiFinance: restored',docKey,'from localStorage → Firebase');
               }
             }catch(_e){}
@@ -1469,6 +1519,31 @@ function MainApp({onLogout}){
       });
     });
     return()=>unsubs.forEach(u=>u());
+  },[]);
+
+
+  /* ── Daily cloud backups: one dated copy per day, kept for 14 days ── */
+  useEffect(()=>{
+    if(!db)return;
+    const userId=getUid();if(!userId)return;
+    const t=setTimeout(async()=>{
+      if(!navigator.onLine)return;
+      const day=n=>{const d=new Date();d.setDate(d.getDate()-n);return fmtD(d);};
+      const today=day(0);
+      for(const k of BK_KEYS){
+        const key=k+'_'+userId;
+        try{
+          const bref=db.collection('absidifinance').doc(key+'__bk_'+today);
+          const b=await bref.get({source:'server'});
+          if(!b.exists){
+            const cur=await db.collection('absidifinance').doc(key).get({source:'server'});
+            if(cur.exists&&cur.data().v!==undefined)await bref.set({v:cur.data().v,at:Date.now()});
+          }
+          for(let n=15;n<=20;n++)db.collection('absidifinance').doc(key+'__bk_'+day(n)).delete().catch(()=>{});
+        }catch(e){}
+      }
+    },8000);
+    return()=>clearTimeout(t);
   },[]);
 
   /* ── Live FX rates for client expected income ── */
@@ -6909,6 +6984,26 @@ function SettingsTab({aiApiKey,setAiApiKey,settings,setSettings}){
       setTimeout(()=>location.reload(),600);
     }catch(e){setSyncMsg('Pull failed: '+(e&&e.message||e)+'. Check your internet and try again.');setSyncBusy(false);}
   };
+  const[bkDate,setBkDate]=useState(()=>{const d=new Date();d.setDate(d.getDate()-1);return fmtD(d);});
+  const restoreBackup=async()=>{
+    if(!db){setSyncMsg('Cloud is not connected on this device.');return;}
+    if(!confirm('Restore the cloud and this device to the backup from '+bkDate+'? Anything entered after that day will be replaced.'))return;
+    setSyncBusy(true);setSyncMsg('Restoring backup...');
+    try{
+      const u=getUid();let n=0;
+      for(const k of BK_KEYS){
+        const b=await db.collection('absidifinance').doc(k+'_'+u+'__bk_'+bkDate).get({source:'server'});
+        if(b.exists&&b.data().v!==undefined){
+          const ref=db.collection('absidifinance').doc(k+'_'+u);
+          const cur=await ref.get({source:'server'});
+          await ref.set({v:b.data().v,rev:((cur.exists&&cur.data().rev)||0)+1});
+          localStorage.setItem(k+'_'+u,b.data().v);n++;
+        }
+      }
+      if(!n){setSyncMsg('No backup found for '+bkDate+'. Backups start the first day this version runs and are kept for 14 days.');setSyncBusy(false);return;}
+      setSyncMsg('Restored '+n+' items. Reloading...');setTimeout(()=>location.reload(),600);
+    }catch(e){setSyncMsg('Restore failed: '+(e&&e.message||e));setSyncBusy(false);}
+  };
   const pushCloud=async()=>{
     if(!db){setSyncMsg('Cloud is not connected on this device.');return;}
     if(!confirm('Overwrite the CLOUD with the data on THIS device? Only do this on the device with the correct numbers.'))return;
@@ -6917,7 +7012,7 @@ function SettingsTab({aiApiKey,setAiApiKey,settings,setSettings}){
       const u=getUid();let n=0;
       for(const k of SYNC_KEYS){
         const raw=localStorage.getItem(k+'_'+u);
-        if(raw!==null){await db.collection('absidifinance').doc(k+'_'+u).set({v:raw});_lastCloud[k+'_'+u]=raw;n++;}
+        if(raw!==null){const _r=db.collection('absidifinance').doc(k+'_'+u);const _c=await _r.get({source:'server'});const _nr=((_c.exists&&_c.data().rev)||0)+1;await _r.set({v:raw,rev:_nr});_rev[k+'_'+u]=_nr;_lastCloud[k+'_'+u]=raw;n++;}
       }
       setSyncMsg('Pushed '+n+' items. Your other devices will update on their own.');
     }catch(e){setSyncMsg('Push failed: '+(e&&e.message||e));}
@@ -6968,6 +7063,10 @@ function SettingsTab({aiApiKey,setAiApiKey,settings,setSettings}){
         <div style={{display:'flex',gap:'10px',flexWrap:'wrap'}}>
           <button className="btn bp" disabled={syncBusy} onClick={pullCloud}>⬇ Pull cloud to this device</button>
           <button className="btn bs" disabled={syncBusy} onClick={pushCloud}>⬆ Push this device to cloud</button>
+        </div>
+        <div style={{display:'flex',gap:'8px',flexWrap:'wrap',alignItems:'center',marginTop:'12px'}}>
+          <input type="date" className="fi" style={{maxWidth:'170px'}} value={bkDate} onChange={e=>setBkDate(e.target.value)}/>
+          <button className="btn bs" disabled={syncBusy} onClick={restoreBackup}>Restore daily backup</button>
         </div>
         {syncMsg&&<p style={{fontSize:'12px',color:'#475569',margin:'12px 0 0'}}>{syncMsg}</p>}
         <p style={{fontSize:'11px',color:'var(--text3)',margin:'10px 0 0'}}>Use Pull on the phone (cloud holds the laptop data). Use Push only on the device that has the correct data.</p>
